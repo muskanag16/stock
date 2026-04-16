@@ -19,43 +19,45 @@
 #         yield db
 #     finally:
 #         db.close()
-from sqlalchemy import create_engine
+
+
+from sqlalchemy import create_engine, Column, String, Float, Integer, Date
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import os
 import pathlib
 
 def get_database_path():
-    """Get a writable database path for the current environment"""
+    """Get writable database path for Render deployment"""
     
-    # For Render.com
+    # For Render.com - use /tmp directory (writable)
     if os.environ.get('RENDER'):
-        return "/tmp/stocks.db"
+        db_path = "/tmp/stocks.db"
+        print(f"Using Render database path: {db_path}")
+        return db_path
     
     # For Railway.app
     if os.environ.get('RAILWAY'):
-        return "/tmp/stocks.db"
+        db_path = "/tmp/stocks.db"
+        return db_path
     
-    # For PythonAnywhere
-    if os.environ.get('PYTHONANYWHERE_DOMAIN'):
-        home = os.path.expanduser("~")
-        db_dir = os.path.join(home, "stock_data")
-        os.makedirs(db_dir, exist_ok=True)
-        return os.path.join(db_dir, "stocks.db")
-    
-    # Local development
+    # For local development
     data_dir = pathlib.Path("./data")
     data_dir.mkdir(exist_ok=True)
-    return str(data_dir / "stocks.db")
+    db_path = str(data_dir / "stocks.db")
+    print(f"Using local database path: {db_path}")
+    return db_path
 
+# SQLite database URL
 DATABASE_URL = f"sqlite:///{get_database_path()}"
 
-# Create engine with proper settings for deployment
+print(f"Database URL: {DATABASE_URL}")
+
 engine = create_engine(
     DATABASE_URL, 
     connect_args={"check_same_thread": False},
-    pool_size=5,
-    max_overflow=10
+    pool_size=10,
+    max_overflow=20
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

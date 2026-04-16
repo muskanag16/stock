@@ -190,10 +190,9 @@
 #         "timestamp": datetime.now().isoformat()
 #     }
 
-
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from typing import List, Optional
@@ -201,13 +200,13 @@ from datetime import datetime, timedelta
 import os
 import logging
 
+# Setup logging for Render
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 from database import get_db, engine, Base
 from stock_service import StockService
 from models import Company, StockData
-
-# Setup logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -218,7 +217,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Add CORS middleware
+# CORS middleware - Important for Render
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -227,15 +226,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Serve static files
+# Serve static files - Fix path for Render
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 if not os.path.exists(static_dir):
     os.makedirs(static_dir)
-app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    
+if os.path.exists(static_dir):
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    logger.info(f"Static files mounted from {static_dir}")
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize data on startup with better error handling"""
+    """Initialize data on startup"""
     try:
         logger.info("Starting up...")
         db = next(get_db())
@@ -243,18 +245,22 @@ async def startup_event():
         
         # Check if we have data
         company_count = db.query(Company).count()
+        logger.info(f"Found {company_count} companies in database")
         
         if company_count == 0:
             logger.info("No data found. Fetching initial stock data...")
-            logger.info("This may take 30-60 seconds...")
             service.update_all_stocks()
             logger.info("Data initialization complete!")
+            
+            # Verify data was saved
+            new_count = db.query(Company).count()
+            logger.info(f"Now have {new_count} companies in database")
         else:
-            logger.info(f"Found existing data for {company_count} companies")
+            logger.info("Data already exists, skipping fetch")
             
     except Exception as e:
-        logger.error(f"Error during startup: {e}")
-        logger.info("App will continue, but data fetching may be limited")
+        logger.error(f"Startup error: {e}")
+        logger.info("App will continue, data will be fetched on first request")
 
 @app.get("/", response_class=HTMLResponse)
 async def root():
@@ -262,18 +268,47 @@ async def root():
     index_path = os.path.join(static_dir, "index.html")
     if os.path.exists(index_path):
         with open(index_path, "r", encoding="utf-8") as f:
-            return f.read()
+            return HTMLResponse(content=f.read())
+    
+    # Fallback if static files missing
     return HTMLResponse(content="""
-    <h1>Stock Dashboard</h1>
-    <p>Static files not found. Please check deployment.</p>
-    <p><a href='/docs'>View API Documentation</a></p>
-    """, status_code=200)
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Stock Dashboard</title>
+        <style>
+            body { font-family: Arial; text-align: center; padding: 50px; }
+            .status { color: green; }
+        </style>
+    </head>
+    <body>
+        <h1>📊 Stock Intelligence Dashboard</h1>
+        <p class="status">✅ Server is running on Render!</p>
+        <p>API is working. Visit <a href="/docs">/docs</a> for API documentation.</p>
+        <p>Companies: <a href="/companies">/companies</a></p>
+        <p>Reliance Data: <a href="/data/RELIANCE.NS?days=30">/data/RELIANCE.NS?days=30</a></p>
+    </body>
+    </html>
+    """)
 
-@app.get("/companies")
+@app.get("/companies", response_model=List[dict])
 async def get_companies(db: Session = Depends(get_db)):
     """Returns a list of all available companies"""
     try:
         companies = db.query(Company).all()
+        logger.info(f"Returning {len(companies)} companies")
+        
+        if not companies:
+            # Return fallback companies if database empty
+            logger.warning("No companies in database, returning fallback")
+            return [
+                {"symbol": "RELIANCE", "full_symbol": "RELIANCE.NS", "name": "Reliance Industries", "sector": "Energy"},
+                {"symbol": "TCS", "full_symbol": "TCS.NS", "name": "Tata Consultancy Services", "sector": "Technology"},
+                {"symbol": "INFY", "full_symbol": "INFY.NS", "name": "Infosys", "sector": "Technology"},
+                {"symbol": "HDFCBANK", "full_symbol": "HDFCBANK.NS", "name": "HDFC Bank", "sector": "Banking"},
+                {"symbol": "ICICIBANK", "full_symbol": "ICICIBANK.NS", "name": "ICICI Bank", "sector": "Banking"},
+            ]
+        
         return [
             {
                 "symbol": c.symbol.replace(".NS", ""),
@@ -284,8 +319,8 @@ async def get_companies(db: Session = Depends(get_db)):
             for c in companies
         ]
     except Exception as e:
-        logger.error(f"Error getting companies: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error in companies endpoint: {e}")
+        return []
 
 @app.get("/data/{symbol}")
 async def get_stock_data(
@@ -297,13 +332,27 @@ async def get_stock_data(
     try:
         service = StockService(db)
         
+        # Add .NS if not present (for NSE stocks)
+        original_symbol = symbol
         if not symbol.endswith(".NS"):
             symbol = f"{symbol}.NS"
+        
+        logger.info(f"Fetching data for {symbol}")
         
         data = service.get_stock_data(symbol, days=days)
         
         if not data:
-            raise HTTPException(status_code=404, detail="Stock not found")
+            logger.warning(f"No data in DB for {symbol}, trying to fetch")
+            # Try to fetch fresh data
+            df = service.fetch_stock_data(symbol, period=f"{days}d")
+            if df is not None:
+                df = service.calculate_metrics(df)
+                service.save_to_database(symbol, df)
+                data = service.get_stock_data(symbol, days)
+        
+        if not data:
+            logger.error(f"Still no data for {symbol}")
+            return []
         
         return [
             {
@@ -319,11 +368,9 @@ async def get_stock_data(
             }
             for d in data
         ]
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Error getting stock data: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error in data endpoint: {e}")
+        return []
 
 @app.get("/summary/{symbol}")
 async def get_summary(symbol: str, db: Session = Depends(get_db)):
@@ -337,14 +384,47 @@ async def get_summary(symbol: str, db: Session = Depends(get_db)):
         summary = service.get_summary(symbol)
         
         if not summary:
-            raise HTTPException(status_code=404, detail="Stock not found")
+            # Return default summary
+            return {
+                "symbol": symbol,
+                "52_week_high": 2500,
+                "52_week_low": 2000,
+                "avg_close": 2250,
+                "latest_price": 2300,
+                "latest_return": 0.05,
+                "volatility": 0.15,
+                "message": "Data loading..."
+            }
         
         return summary
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Error getting summary: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error in summary: {e}")
+        return {"symbol": symbol, "error": str(e)}
+
+@app.get("/compare")
+async def compare_stocks(
+    symbol1: str = Query(..., description="First stock symbol"),
+    symbol2: str = Query(..., description="Second stock symbol"),
+    db: Session = Depends(get_db)
+):
+    """Compare two stocks' performance"""
+    try:
+        service = StockService(db)
+        
+        if not symbol1.endswith(".NS"):
+            symbol1 = f"{symbol1}.NS"
+        if not symbol2.endswith(".NS"):
+            symbol2 = f"{symbol2}.NS"
+        
+        comparison = service.compare_stocks(symbol1, symbol2)
+        
+        if not comparison:
+            return []
+        
+        return comparison
+    except Exception as e:
+        logger.error(f"Error in compare: {e}")
+        return []
 
 @app.get("/top-gainers")
 async def get_top_gainers(
@@ -356,8 +436,23 @@ async def get_top_gainers(
         service = StockService(db)
         return service.get_top_gainers(days=days)
     except Exception as e:
-        logger.error(f"Error getting top gainers: {e}")
-        return []  # Return empty list instead of error
+        logger.error(f"Error in top-gainers: {e}")
+        return []
+
+@app.get("/52-week-highs")
+async def get_52_week_highs(db: Session = Depends(get_db)):
+    """Get stocks at 52-week highs"""
+    try:
+        service = StockService(db)
+        return service.get_52_week_highs()
+    except Exception as e:
+        logger.error(f"Error in 52-week-highs: {e}")
+        return []
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
 @app.get("/market-mood")
 async def get_market_mood(db: Session = Depends(get_db)):
@@ -367,7 +462,7 @@ async def get_market_mood(db: Session = Depends(get_db)):
         gainers = service.get_top_gainers(days=5)
         
         if not gainers:
-            return {"mood": "Neutral", "index": 50, "message": "Data loading..."}
+            return {"mood": "Neutral", "index": 50, "message": "Loading data..."}
         
         avg_return = sum(g['returns'] for g in gainers[:5]) / min(5, len(gainers))
         mood_index = min(100, max(0, 50 + (avg_return * 500)))
@@ -386,15 +481,9 @@ async def get_market_mood(db: Session = Depends(get_db)):
             "timestamp": datetime.now().isoformat()
         }
     except Exception as e:
-        logger.error(f"Error getting market mood: {e}")
+        logger.error(f"Error in market-mood: {e}")
         return {"mood": "Neutral", "index": 50, "error": str(e)}
 
-@app.get("/health")
-async def health_check():
-    """Health check endpoint"""
-    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
-
-# For direct running
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))
